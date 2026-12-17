@@ -17,6 +17,7 @@ const mime = {
   '.gif': 'image/gif', '.ico': 'image/x-icon', '.pdf': 'application/pdf',
 };
 const variants = [];
+const exampleFiles = files => files.filter(file => file.startsWith('examples/')).sort();
 let temporary;
 
 async function filesWithin(directory, base = directory) {
@@ -43,6 +44,7 @@ before(async () => {
       portrait: { src: 'assets/portrait-example.svg', alt: '' },
       groups: [{ links: [
         { label: 'My work', url: 'work.html' },
+        { label: 'Case study', url: 'examples/case-study.html' },
         { label: 'A document', url: 'assets/document.pdf' },
         { label: 'Say hello', url: 'mailto:hello@example.com' },
       ] }],
@@ -60,9 +62,20 @@ before(async () => {
       await fs.writeFile(stockIcon, '<svg xmlns="http://www.w3.org/2000/svg"/>');
     }
     if (name === 'personal') {
+      // One linked page and one unlinked owner file with a demo filename.
+      await fs.mkdir(path.join(root, 'public/examples'), { recursive: true });
+      await fs.writeFile(path.join(root, 'public/examples/case-study.html'), '<a href="../index.html">Back to profile</a>');
+      await fs.writeFile(path.join(root, 'public/examples/minimal.html'), '<h1>Owner portfolio</h1>');
       await fs.writeFile(path.join(root, 'public/assets/personal.ico'), 'fixture');
       await fs.writeFile(path.join(root, 'public/work.html'), '<!doctype html><html lang="en"><head><title>Work</title><link rel="stylesheet" href="assets/site.css"></head><body><a href="index.html">Back to profile</a><img src="assets/portrait-example.svg" alt=""></body></html>');
       await fs.writeFile(path.join(root, 'public/assets/document.pdf'), '%PDF-1.4\n% portable static test fixture\n');
+    }
+    const ownerExamples = new Map();
+    if (!profile.demo) {
+      const publicRoot = path.join(root, 'public');
+      for (const file of exampleFiles(await filesWithin(publicRoot))) {
+        ownerExamples.set(file, await fs.readFile(path.join(publicRoot, file)));
+      }
     }
     const built = await buildSite(root);
     for (const mount of ['/', '/people/alex/']) {
@@ -70,7 +83,7 @@ before(async () => {
       const target = path.join(host, mount.slice(1));
       await fs.mkdir(target, { recursive: true });
       await fs.cp(built.directory, target, { recursive: true });
-      variants.push({ name, profile, host, mount, files: await filesWithin(target) });
+      variants.push({ name, profile, host, mount, ownerExamples, pages: built.pages, files: await filesWithin(target) });
     }
   }
 });
@@ -79,7 +92,7 @@ after(async () => { if (temporary) await fs.rm(temporary, { recursive: true, for
 
 const unescapeAttribute = value => value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 function attribute(tag, name) {
-  const found = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'));
+  const found = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'));
   return found ? unescapeAttribute(found[1] ?? found[2]) : undefined;
 }
 
@@ -132,6 +145,19 @@ async function inspectDeployment(variant) {
   return visited;
 }
 
+test('non-demo builds preserve owner examples byte for byte without generating demo pages', async () => {
+  for (const { name, profile, host, mount, files, pages, ownerExamples } of variants) {
+    if (profile.demo) continue;
+    assert.deepEqual(pages, ['index.html'], `Unexpected generated pages for ${name}`);
+    assert.ok(!files.includes('guide.html'));
+    assert.deepEqual(exampleFiles(files), [...ownerExamples.keys()], `Unexpected examples for ${name} at ${mount}`);
+    for (const [file, original] of ownerExamples) {
+      const deployed = await fs.readFile(path.join(host, mount.slice(1), file));
+      assert.ok(deployed.equals(original), `Changed owner file ${file} for ${name} at ${mount}`);
+    }
+  }
+});
+
 test('configured, demo, starter and personalized builds work at domain root and a nested path', async () => {
   for (const variant of variants) {
     const graph = await inspectDeployment(variant);
@@ -142,6 +168,8 @@ test('configured, demo, starter and personalized builds work at domain root and 
     }
     assert.ok([...graph.keys()].some(filename => filename.endsWith('.woff2')), 'Self-hosted fonts must resolve from CSS');
     const html = await fs.readFile(path.join(variant.host, prefix.slice(1), 'index.html'), 'utf8');
+    // The graph includes every HTML file, even pages the homepage never links to.
+    const homeLinks = new Set(Array.from(html.matchAll(/<a\b[^>]*>/gi), ([tag]) => attribute(tag, 'href')));
     assert.match(html, /<h1>[^<]+<\/h1>/);
     assert.equal(attribute(html.match(/<link rel="icon"[^>]*>/)?.[0] ?? '', 'href'), favicon);
     assert.match(html, /<a class="(?:link-row|featured-link)" href="/);
@@ -149,16 +177,19 @@ test('configured, demo, starter and personalized builds work at domain root and 
       assert.match(html, /class="demo-bar"/);
       assert.match(html, /name="robots" content="noindex, nofollow"/);
       for (const file of ['guide.html', 'examples/minimal.html', 'examples/portrait.html', 'examples/directory.html']) {
+        if (variant.name === 'demo') assert.ok(homeLinks.has(file), `Demo homepage must link to ${file}`);
         assert.ok(graph.has(prefix + file), `Default demo must keep ${file} reachable`);
       }
     } else {
       assert.doesNotMatch(html, /class="demo-bar"|name="robots"/);
       if (!variant.profile.site?.url) assert.doesNotMatch(html, /rel="canonical"/);
-      assert.ok(!variant.files.includes('guide.html'));
-      assert.ok(!variant.files.some(file => file.startsWith('examples/')));
     }
     if (variant.name === 'personal') {
       assert.match(html, /<h1>Portable example<\/h1>/);
+      for (const { url } of variant.profile.groups[0].links) {
+        assert.ok(homeLinks.has(url), `Personal fixture homepage must link to ${url}`);
+      }
+      assert.match(html, /<img\b[^>]*\ssrc="assets\/portrait-example\.svg"/i);
       assert.ok(graph.has(prefix + 'work.html'));
       assert.ok(graph.has(prefix + 'assets/document.pdf'));
       assert.ok(graph.has(prefix + 'assets/portrait-example.svg'));
