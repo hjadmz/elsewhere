@@ -1,6 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import { createServer, get } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,7 @@ const mime = {
   '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml',
   '.woff2': 'font/woff2', '.png': 'image/png', '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif',
-  '.gif': 'image/gif', '.pdf': 'application/pdf',
+  '.gif': 'image/gif', '.ico': 'image/x-icon', '.pdf': 'application/pdf',
 };
 const variants = [];
 let temporary;
@@ -31,25 +31,36 @@ async function filesWithin(directory, base = directory) {
 
 before(async () => {
   temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'elsewhere-portability-'));
-  for (const name of ['defaults', 'personal']) {
+  const read = async file => JSON.parse(await fs.readFile(path.join(project, file), 'utf8'));
+  const starter = await read('starter.json');
+  const profiles = {
+    configured: await read('profile.json'),
+    demo: await read('examples/minimal.json'),
+    starter,
+    personal: {
+      ...starter, name: 'Portable example', bio: 'My projects and contact information.',
+      site: { favicon: 'assets/personal.ico' },
+      portrait: { src: 'assets/portrait-example.svg', alt: '' },
+      groups: [{ links: [
+        { label: 'My work', url: 'work.html' },
+        { label: 'A document', url: 'assets/document.pdf' },
+        { label: 'Say hello', url: 'mailto:hello@example.com' },
+      ] }],
+    },
+  };
+  for (const [name, profile] of Object.entries(profiles)) {
     const root = path.join(temporary, name);
     await fs.mkdir(root);
     await fs.cp(path.join(project, 'public'), path.join(root, 'public'), { recursive: true });
     await fs.cp(path.join(project, 'examples'), path.join(root, 'examples'), { recursive: true });
-    if (name === 'defaults') await fs.copyFile(path.join(project, 'profile.json'), path.join(root, 'profile.json'));
-    else {
-      // No canonical host, appearance options, demo controls, or application
-      // service is required. Local destinations travel with the built folder.
-      const profile = {
-        name: 'Portable example', demo: false,
-        portrait: { src: 'assets/portrait-example.svg', alt: '' },
-        groups: [{ links: [
-          { label: 'My work', url: 'work.html' },
-          { label: 'A document', url: 'assets/document.pdf' },
-          { label: 'Say hello', url: 'mailto:hello@example.com' },
-        ] }],
-      };
-      await fs.writeFile(path.join(root, 'profile.json'), JSON.stringify(profile));
+    await fs.writeFile(path.join(root, 'profile.json'), JSON.stringify(profile));
+    // Supply the stock fixtures' icon if the owner replaced it. Never repair the configured build.
+    const stockIcon = path.join(root, 'public/assets/favicon.svg');
+    if ((name === 'demo' || name === 'starter') && !existsSync(stockIcon)) {
+      await fs.writeFile(stockIcon, '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    }
+    if (name === 'personal') {
+      await fs.writeFile(path.join(root, 'public/assets/personal.ico'), 'fixture');
       await fs.writeFile(path.join(root, 'public/work.html'), '<!doctype html><html lang="en"><head><title>Work</title><link rel="stylesheet" href="assets/site.css"></head><body><a href="index.html">Back to profile</a><img src="assets/portrait-example.svg" alt=""></body></html>');
       await fs.writeFile(path.join(root, 'public/assets/document.pdf'), '%PDF-1.4\n% portable static test fixture\n');
     }
@@ -59,7 +70,7 @@ before(async () => {
       const target = path.join(host, mount.slice(1));
       await fs.mkdir(target, { recursive: true });
       await fs.cp(built.directory, target, { recursive: true });
-      variants.push({ name, host, mount, files: await filesWithin(target) });
+      variants.push({ name, profile, host, mount, files: await filesWithin(target) });
     }
   }
 });
@@ -121,29 +132,36 @@ async function inspectDeployment(variant) {
   return visited;
 }
 
-test('default and demo-free builds are complete static folders at domain root and a nested path', async () => {
+test('configured, demo, starter and personalized builds work at domain root and a nested path', async () => {
   for (const variant of variants) {
     const graph = await inspectDeployment(variant);
     const prefix = variant.mount;
-    for (const resource of ['index.html', 'assets/site.css', 'assets/enhance.js', 'assets/favicon.svg']) {
+    const favicon = variant.profile.site?.favicon?.trim() || 'assets/favicon.svg';
+    for (const resource of ['index.html', 'assets/site.css', 'assets/enhance.js', favicon]) {
       assert.ok(graph.has(prefix + resource), `Missing ${resource} for ${variant.name} at ${prefix}`);
     }
     assert.ok([...graph.keys()].some(filename => filename.endsWith('.woff2')), 'Self-hosted fonts must resolve from CSS');
     const html = await fs.readFile(path.join(variant.host, prefix.slice(1), 'index.html'), 'utf8');
     assert.match(html, /<h1>[^<]+<\/h1>/);
+    assert.equal(attribute(html.match(/<link rel="icon"[^>]*>/)?.[0] ?? '', 'href'), favicon);
     assert.match(html, /<a class="(?:link-row|featured-link)" href="/);
-    if (variant.name === 'personal') {
-      assert.doesNotMatch(html, /class="demo-bar"|name="robots"|rel="canonical"/);
-      assert.ok(!variant.files.includes('guide.html'));
-      assert.ok(!variant.files.some(file => file.startsWith('examples/')));
-      assert.ok(graph.has(prefix + 'work.html'));
-      assert.ok(graph.has(prefix + 'assets/document.pdf'));
-      assert.ok(graph.has(prefix + 'assets/portrait-example.svg'));
-    } else {
+    if (variant.name === 'demo' || (variant.name === 'configured' && variant.profile.demo)) {
       assert.match(html, /class="demo-bar"/);
+      assert.match(html, /name="robots" content="noindex, nofollow"/);
       for (const file of ['guide.html', 'examples/minimal.html', 'examples/portrait.html', 'examples/directory.html']) {
         assert.ok(graph.has(prefix + file), `Default demo must keep ${file} reachable`);
       }
+    } else {
+      assert.doesNotMatch(html, /class="demo-bar"|name="robots"/);
+      if (!variant.profile.site?.url) assert.doesNotMatch(html, /rel="canonical"/);
+      assert.ok(!variant.files.includes('guide.html'));
+      assert.ok(!variant.files.some(file => file.startsWith('examples/')));
+    }
+    if (variant.name === 'personal') {
+      assert.match(html, /<h1>Portable example<\/h1>/);
+      assert.ok(graph.has(prefix + 'work.html'));
+      assert.ok(graph.has(prefix + 'assets/document.pdf'));
+      assert.ok(graph.has(prefix + 'assets/portrait-example.svg'));
     }
   }
 });
