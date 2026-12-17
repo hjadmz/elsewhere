@@ -181,3 +181,70 @@ test('missing currentScript falls back to the current document directory', () =>
   const other = openPage({ store, scriptURL: null, url: 'https://profiles.example/people/bob/index.html' });
   assert.equal(other.root.dataset.theme, undefined);
 });
+
+const sectionsSource = await readFile(new URL('../public/assets/sections.js', import.meta.url), 'utf8');
+
+function openDirectory(hash = '') {
+  // At 390 × 844, the 6/4/2-link directory can scroll only 552px. Both
+  // the second and third headings are visible there, below the reading line.
+  const viewport = { clientHeight: 844, scrollHeight: 1396 };
+  const window = element({
+    innerHeight: viewport.clientHeight, scrollY: 552, location: { hash },
+    requestAnimationFrame(callback) { callback(); },
+  });
+  const label = { hidden: true, textContent: '' };
+  const summary = { querySelector: () => label };
+  const links = ['Make & build', 'Write & share', 'Connect & explore'].map((textContent, index) => ({
+    hash: '#group-' + (index + 1), textContent,
+    closest() { return this; },
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+  }));
+  const groups = [249, 708, 1036].map((top, index) => ({
+    getAttribute: name => name === 'aria-labelledby' ? links[index].hash.slice(1) : null,
+    getBoundingClientRect: () => ({ top: top - window.scrollY }),
+  }));
+  const disclosure = element({ dataset: {}, querySelector: () => summary, querySelectorAll: () => links });
+  const document = { documentElement: viewport, querySelector: () => disclosure, querySelectorAll: () => groups };
+  vm.runInNewContext(sectionsSource, { document, window }, { filename: 'sections.js' });
+  window.emit('pageshow');
+  return {
+    window, disclosure, links,
+    expectCurrent(link) {
+      assert.deepEqual(links.filter(item => item['aria-current'] === 'location'), link ? [link] : []);
+      assert.equal(label.hidden, !link);
+      assert.equal(label.textContent, link?.textContent ?? '');
+    },
+  };
+}
+
+test('Sections follows fragment navigation even when two headings share the same scroll limit', () => {
+  const { window, links, expectCurrent } = openDirectory('#group-2');
+  expectCurrent(links[1]);
+  for (const link of [links[2], links[1]]) {
+    window.location.hash = link.hash;
+    window.emit('hashchange');
+    expectCurrent(link);
+  }
+  window.emit('resize');
+  expectCurrent(links[1]);
+});
+
+test('scrolling away releases the selection and reselecting the same hash restores it', () => {
+  const { window, disclosure, links, expectCurrent } = openDirectory('#group-2');
+  window.scrollY = 200;
+  window.emit('scroll');
+  expectCurrent(links[0]);
+  window.scrollY = 0;
+  window.emit('scroll');
+  expectCurrent();
+  window.scrollY = 552;
+  window.emit('scroll');
+  expectCurrent(links[2]);
+  disclosure.open = true;
+  disclosure.emit('click', { target: links[1], button: 0, metaKey: true });
+  expectCurrent(links[2]);
+  disclosure.emit('click', { target: links[1], button: 0 });
+  assert.equal(disclosure.open, false);
+  expectCurrent(links[1]);
+});
