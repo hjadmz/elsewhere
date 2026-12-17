@@ -18,7 +18,7 @@
     // destination there, but resume normal tracking once the reader leaves.
     if (destination && (!atEnd || destination.getBoundingClientRect().top < 0)) destination = undefined;
     let currentGroup = destination;
-    if (!currentGroup && atEnd && window.scrollY > 0) currentGroup = groups.at(-1);
+    if (!currentGroup && atEnd && window.scrollY > 0) currentGroup = groups[groups.length - 1];
     if (!currentGroup) {
       for (const group of groups) {
         if (group.getBoundingClientRect().top > readingLine) break;
