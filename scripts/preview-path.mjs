@@ -15,9 +15,32 @@ function insideRoot(root, file) {
     && !part.split(sep).some((segment) => segment.startsWith('.'));
 }
 
-async function resolveInside(root, candidate) {
+function listedName(entries, name) {
+  const exact = entries.find(item => item === name);
+  if (exact) return exact;
+  // Allow only Unicode composition and one-to-one case variants of a listed
+  // entry. The filesystem must also accept that spelling on this volume.
+  const requested = Array.from(name);
+  for (const entry of entries) {
+    for (const form of ['NFC', 'NFD']) {
+      const letters = Array.from(entry.normalize(form));
+      if (letters.length !== requested.length) continue;
+      const spelling = letters.map((letter, i) =>
+        [letter, letter.toLowerCase(), letter.toUpperCase()].find(value => value === requested[i]));
+      if (spelling.every(Boolean)) return spelling.join('');
+    }
+  }
+  throw Object.assign(new Error('Missing preview entry'), { code: 'ENOENT' });
+}
+
+async function resolveEntry(root, directory, name, trailingSlash = false) {
+  const selected = listedName(await fs.readdir(directory), name);
+  const candidate = join(directory, selected);
   if (!insideRoot(root, candidate)) return null;
-  const file = await fs.realpath(candidate);
+  // Check the actual entry without following links, including for alternate spellings.
+  const entry = await fs.lstat(candidate);
+  if (!entry.isFile() && !entry.isDirectory()) return null;
+  const file = await fs.realpath(trailingSlash ? join(candidate, sep) : candidate);
   return insideRoot(root, file) ? file : null;
 }
 
@@ -31,16 +54,22 @@ export async function resolvePreviewPath(root, target) {
     return { status: 400 };
   }
   // Inspect the original path before normalization can remove traversal segments.
-  if (path.includes('\0') || path.includes('\\') || path.split('/').some((part) => part.startsWith('.'))) {
+  const parts = path.split('/').filter(Boolean);
+  if (path.includes('\0') || path.includes('\\') || parts.some(part => part.startsWith('.'))) {
     return { status: 404 };
   }
 
-  let file = await resolveInside(root, join(root, path));
-  if (!file) return { status: 404 };
+  // A rebuild can replace dist/ while the preview is running.
+  if (!(await fs.lstat(root)).isDirectory()) return { status: 404 };
+  let file = root;
+  for (const [i, part] of parts.entries()) {
+    file = await resolveEntry(root, file, part, i === parts.length - 1 && path.endsWith('/'));
+    if (!file) return { status: 404 };
+  }
   let info = await fs.stat(file);
   if (info.isDirectory()) {
     if (!path.endsWith('/')) return { status: 301, location: `${raw}/${target.slice(raw.length)}` };
-    file = await resolveInside(root, join(file, 'index.html'));
+    file = await resolveEntry(root, file, 'index.html');
     if (!file) return { status: 404 };
     info = await fs.stat(file);
   }
